@@ -71,6 +71,7 @@
   .edif{border:1px solid var(--linea);padding:8px 10px;margin-top:8px}
   .edif-cab{font-size:12.5px;margin-bottom:4px}
   tr.sel td{background:var(--marca)}
+  ol.pasos{margin:4px 0 0;padding-left:18px} ol.pasos li{margin:2px 0}
   .ojo-c{width:48px;padding-left:0;padding-right:0;white-space:nowrap}
   button.ojo.tr{color:var(--niebla)}
   button.ojo.tr.si{color:var(--negro)}
@@ -95,7 +96,7 @@
 </head>
 <body>
 <header>
-  <h1>DIS para Forma <span style="font-weight:400;font-size:11px;color:var(--niebla)">v0.14 · costos y valores</span></h1>
+  <h1>DIS para Forma <span style="font-weight:400;font-size:11px;color:var(--niebla)">v0.15 · límite de emplazamiento desde DXF</span></h1>
   <p class="sub" id="proyecto">Conectando con Forma…</p>
   <nav role="tablist">
     <button role="tab" aria-selected="true" data-tab="filtro">Edificios</button>
@@ -323,15 +324,29 @@
       <h2>Límites de predio</h2>
       <label class="nota" style="display:grid;gap:3px">Crear los límites como
         <select id="lim-metodo">
-          <option value="nativo">Límite nativo de Forma (importación de linderos)</option>
-          <option value="elemento">Elemento con plantilla</option>
+          <option value="guia">Guía para límite de emplazamiento nativo (recomendado)</option>
+          <option value="elemento">Elemento con categoría de límite (puede verse genérico)</option>
         </select></label>
+      <p class="nota" id="lim-nota"></p>
 
       <div class="acciones">
         <button class="btn sec" id="btn-prev">Previsualizar en escena</button>
         <button class="btn" id="btn-dxf-aplicar">Aplicar</button>
       </div>
       <div id="dxf-res"></div>
+      <div id="bloque-guia" hidden>
+        <h2>Convertir guías en límite de emplazamiento</h2>
+        <ol class="nota pasos">
+          <li>En Forma, activa la herramienta <b>Límite de emplazamiento</b>.</li>
+          <li>Elige el modo de <b>seleccionar forma existente</b> (pick) y haz clic sobre la guía punteada creada por el panel.</li>
+          <li>Confirma el límite y vuelve aquí: pulsa <b>Detectar límite nativo</b>.</li>
+        </ol>
+        <div class="acciones">
+          <button class="btn" id="btn-detectar-lim">Detectar límite nativo</button>
+          <button class="btn sec" id="btn-quitar-guias">Quitar guías</button>
+        </div>
+        <div id="guia-res"></div>
+      </div>
 
       <details>
         <summary>Plantillas de límite y zona</summary>
@@ -557,7 +572,8 @@ $("btn-diag").addEventListener("click", async ()=>{
     metricas:S.totales,
     estacionamientos:S.estac,
     edificios:incluidos().map(e=>({nombre:e.nombre,gfa:e.gfa,unidades:e.uni,fuenteUnid:e.fuenteUnid,unidadesFn:e.unidadesFn})),
-    seleccionDxf:S.diagSel ?? null
+    seleccionDxf:S.diagSel ?? null,
+    plantilla:S.diagPlantilla ?? null
   };
   await copiar(JSON.stringify(diag,null,1), "Diagnóstico copiado. Pégalo en el chat de Claude.");
 });
@@ -1809,10 +1825,65 @@ document.querySelectorAll("[data-plantilla]").forEach(b=>b.addEventListener("cli
     if(sel.length!==1) throw new Error("selecciona exactamente un elemento en la escena");
     const { element } = await Forma.elements.getByPath({ path:sel[0] });
     const props={ ...(element.properties||{}) }; delete props.name;
+    const sis=sistemaDe(element.urn), reps=Object.keys(element.representations||{});
     D.plantillas[tipo]=props; guardarG("plantillas",D.plantillas); pintarDxf();
-    estado(`Plantilla de ${TIPOS[tipo].toLowerCase()} guardada. Representaciones de la muestra: ${Object.keys(element.representations||{}).join(", ")||"ninguna"}.`);
+    S.diagPlantilla={ tipo, urn:element.urn, sistema:sis, properties:element.properties, representaciones:reps };
+    estado(`Plantilla de ${TIPOS[tipo].toLowerCase()} guardada (sistema ${sis}; representaciones: ${reps.join(", ")||"ninguna"}).`
+      + (sis!=="integrate" ? " Es un elemento propio de Forma: el panel copia sus propiedades, pero lo que crea queda en el sistema de extensiones; para un límite nativo usa el método de guía." : ""));
   }catch(err){ estado(`No se pudo tomar la plantilla: ${err.message}.`, true); }
 }));
+
+/* --- límites de emplazamiento nativos --- */
+const sistemaDe = urn => (String(urn||"").split(":")[2] || "?");   // urn:adsk-forma-elements:<sistema>:…
+async function pathsLimites(){
+  const set=new Set();
+  for(const c of ["site_limit","siteLimit","site-limit"]){
+    try{ (await Forma.geometry.getPathsByCategory({ category:c })).forEach(p=>set.add(p)); }catch(_){}
+  }
+  return [...set];
+}
+function notaMetodoLim(){
+  $("lim-nota").textContent = $("lim-metodo").value==="guia"
+    ? "Forma no permite que una extensión cree un límite de emplazamiento nativo. El panel coloca una guía exacta del DXF y la conviertes con la herramienta nativa en dos clics."
+    : "Crea un elemento con la categoría de límite. Puede contar como predio en las métricas, pero Forma lo muestra como elemento genérico y no se edita con sus herramientas de límite.";
+}
+$("lim-metodo").addEventListener("change", notaMetodoLim); notaMetodoLim();
+
+function mostrarBloqueGuia(){
+  const e=D.guiaPendiente;
+  $("bloque-guia").hidden = !(e && (e.guias||[]).length);
+  $("guia-res").innerHTML="";
+}
+$("btn-detectar-lim").addEventListener("click", async ()=>{
+  const e=D.guiaPendiente; if(!e) return;
+  try{
+    const antes=new Set(e.limitesAntes||[]), guias=new Set((e.guias||[]).map(g=>g.path));
+    const nuevos=(await pathsLimites()).filter(p=>!antes.has(p) && !guias.has(p) && !e.paths.includes(p));
+    if(!nuevos.length){ $("guia-res").innerHTML='<div class="aviso">Todavía no hay un límite de emplazamiento nuevo. Revisa que lo hayas confirmado en Forma.</div>'; return; }
+    const filas=[];
+    for(const p of nuevos){
+      let a=NaN;
+      try{ const fp=await Forma.geometry.getFootprint({ path:p }); if(fp?.type==="Polygon") a=Math.abs(areaFirmada(fp.coordinates)); }catch(_){}
+      const ref=(e.guias||[]).map(g=>g.area).sort((x,y)=>Math.abs(x-a)-Math.abs(y-a))[0];
+      const dif = isFinite(a)&&ref ? 100*(a-ref)/ref : NaN;
+      filas.push(`<tr><td>${esc(p.split("/").pop())}</td><td class="n">${fmt(a,1)}</td><td class="n">${fmt(ref,1)}</td><td class="n ${Math.abs(dif)>0.5?"falta":"sobra"}">${isFinite(dif)?fmt(dif,2)+" %":"–"}</td></tr>`);
+    }
+    $("guia-res").innerHTML = `<div class="aviso ok">Límite(s) nativo(s) detectado(s). Compara su área con la del DXF:</div>
+      <div class="scroll"><table><thead><tr><th>Límite</th><th class="n">Forma m²</th><th class="n">DXF m²</th><th class="n">Dif.</th></tr></thead><tbody>${filas.join("")}</tbody></table></div>
+      <p class="nota">Si la diferencia es menor a 0.5 %, quita las guías. Si es mayor, probablemente se tomó otra forma: borra ese límite en Forma y repite el paso 2.</p>`;
+    leer();
+  }catch(err){ estado(`No se pudo revisar los límites: ${err.message}.`, true); }
+});
+$("btn-quitar-guias").addEventListener("click", async ()=>{
+  const e=D.guiaPendiente; if(!e) return;
+  let n=0;
+  for(const g of e.guias||[]){ try{ await Forma.elements.remove({ path:g.path }); n++; }catch(_){} }
+  e.paths=e.paths.filter(p=>!(e.guias||[]).some(g=>g.path===p));
+  e.resumen=(e.resumen||"")+" · guías quitadas"; e.guias=[];
+  if(!e.paths.length && !(e.padIds||[]).length && !(e.libIds||[]).length) D.historial=D.historial.filter(x=>x!==e);
+  guardarHist(); pintarHist(); D.guiaPendiente=null; mostrarBloqueGuia();
+  estado(`${n} guía(s) quitada(s).`);
+});
 
 /* --- historial: Aplicar / Volver --- */
 const guardarHist = () => guardar("historial-dxf", D.historial);
@@ -1845,34 +1916,33 @@ $("btn-dxf-aplicar").addEventListener("click", async ()=>{
     if(nEd) res.push(`${nEd} edificio(s) con ${D.edifs.reduce((s,e)=>s+e.res.celdas.length,0)} unidad(es) por planta`);
 
     const cont={limite:0, zona:0}; let enBiblioteca=0;
+    if(cerr.some(p=>tipoDe(p.capa)==="limite")) entrada.limitesAntes = await pathsLimites();
     entrada.libIds=[];
     for(const p of cerr.filter(p=>["limite","zona"].includes(tipoDe(p.capa)))){
       const tipo=tipoDe(p.capa); cont[tipo]++;
       const nombre=`${p.capa} ${cont[tipo]}`;
-      if(tipo==="limite" && $("lim-metodo").value==="nativo"){
-        // Vía documentada para linderos: Forma los procesa como límite de predio nativo
-        const P=S.proyecto || await Forma.project.get();
-        const item = await Forma.geoData.upload({
-          data:{ type:"FeatureCollection", features:[{ type:"Feature", properties:{ name:nombre }, geometry:{ type:"Polygon", coordinates:[anillo(ringLocal(p))] } }] },
-          dataType:"property-boundaries",
-          geoLocation:{ srid:P.srid, refPoint:P.refPoint }
+      if(tipo==="limite" && $("lim-metodo").value==="guia"){
+        // Forma no deja a las extensiones crear límites nativos: se crea una guía virtual exacta
+        // que la herramienta nativa de Límite de emplazamiento puede tomar con "seleccionar forma".
+        const fcG={ type:"FeatureCollection", features:[{ type:"Feature", properties:{}, geometry:{ type:"Polygon", coordinates:[anillo(ringLocal(p))] } }] };
+        const nomG=`Guía límite ${cont.limite}`;
+        const { urn } = await Forma.integrateElements.createElementV2({
+          properties:{ category:"dis_guia_limite", virtual:true, name:nomG },
+          representations:{ footprint:{ type:"embedded-json", data:fcG } }
         });
-        entrada.libIds.push(item.id); guardarHist();
-        if(item.status==="success" && item.urn){
-          const { path } = await Forma.elements.add({ urn:item.urn, name:nombre });
-          entrada.paths.push(path); guardarHist();
-        } else enBiblioteca++;
+        const { path } = await Forma.elements.add({ urn, name:nomG });
+        entrada.paths.push(path); entrada.guias=(entrada.guias||[]).concat([{ path, area:Math.abs(areaFirmada(ringLocal(p))) }]); guardarHist();
         continue;
       }
       const fc={ type:"FeatureCollection", features:[{ type:"Feature", properties:{}, geometry:{ type:"Polygon", coordinates:[anillo(ringLocal(p))] } }] };
       const { urn } = await Forma.integrateElements.createElementV2({
-        properties:{ ...D.plantillas[tipo], name:nombre },
+        properties:{ ...D.plantillas[tipo], ...(tipo==="limite"?{ category:D.plantillas.limite?.category||"site_limit", virtual:true }:{}), name:nombre },
         representations:{ footprint:{ type:"embedded-json", data:fc } }
       });
       const { path } = await Forma.elements.add({ urn, name:nombre });
       entrada.paths.push(path); guardarHist();
     }
-    if(cont.limite) res.push(`${cont.limite} límite(s)`);
+    if(cont.limite) res.push($("lim-metodo").value==="guia" ? `${cont.limite} guía(s) de límite` : `${cont.limite} límite(s)`);
     if(enBiblioteca) avisos.push(`${enBiblioteca} límite(s) quedaron en la Biblioteca de Forma mientras se procesan: arrástralos a la escena desde Biblioteca (nombre "${cerr.find(p=>tipoDe(p.capa)==="limite")?.capa ?? "límite"} n").`);
     if(cont.zona) res.push(`${cont.zona} zona(s)`);
 
@@ -1898,12 +1968,15 @@ $("btn-dxf-aplicar").addEventListener("click", async ()=>{
     entrada.resumen = res.join(", ") || "sin cambios";
     guardarHist();
 
-    if(cont.limite){
-      try{
-        const sa=val((await Forma.areaMetrics.calculate({})).builtInMetrics.siteArea);   // toda la escena: incluye lo recién creado
-        avisos.push(isFinite(sa)&&sa>0 ? `Forma reconoce el predio: ${fmt(sa)} m².`
-          : "Forma no está contando los límites como predio. Usa Volver, guarda una plantilla desde un límite dibujado a mano y aplica de nuevo.");
-      }catch(_){}
+    if(cont.limite && $("lim-metodo").value==="guia"){
+      D.guiaPendiente=entrada; mostrarBloqueGuia();
+      avisos.push("Las guías están en la escena. Sigue los pasos de abajo para convertirlas en límite de emplazamiento nativo.");
+    } else if(cont.limite){
+      // ¿este elemento cuenta como predio? se mide solo lo recién creado
+      let sa=NaN; try{ sa=val((await Forma.areaMetrics.calculate({ paths:entrada.paths })).builtInMetrics.siteArea); }catch(_){}
+      avisos.push(isFinite(sa)&&sa>0
+        ? `Forma cuenta ${fmt(sa)} m² de predio en lo creado, aunque en la interfaz puede verse como elemento genérico.`
+        : "Forma no cuenta lo creado como predio. Usa Volver y aplica con el método de guía.");
     }
     await quitarPreview();
     $("dxf-res").innerHTML=`<div class="aviso ok">Aplicado: ${esc(entrada.resumen)}.</div>`+avisos.map(a=>`<p class="nota">${esc(a)}</p>`).join("");
@@ -1935,6 +2008,7 @@ $("btn-dxf-volver").addEventListener("click", async ()=>{
       await Forma.terrain.applyPads(quedan);   // conserva las plataformas que no vienen de esta aplicación
     }
     D.historial.pop(); guardarHist();
+    if(D.guiaPendiente===e){ D.guiaPendiente=null; mostrarBloqueGuia(); }
     $("dxf-res").innerHTML=`<div class="aviso ok">Deshecho: ${esc(e.resumen)}.${fallos?` ${fallos} elemento(s) ya no existían.`:""}</div>`;
     estado("Se deshizo la última aplicación.");
   }catch(err){ console.error(err); estado(`No se pudo deshacer: ${err.message}.`, true); }
